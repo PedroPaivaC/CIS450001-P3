@@ -130,14 +130,14 @@ pthread_mutex_t order_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t  order_cv   = PTHREAD_COND_INITIALIZER;
 
 int next_seq = 0; // assigned arrival order after the 2s mandatory stop
-int next_to_cross = 0; // which car ID is allowed to cross next
 
 // state struct assigned to each car
 typedef struct {
     car_t c;
     int seq; // global arrival order
     int arrived; // set to true after mandatory 2s wait at stop sign
-    int crossed; // set to true after exiting
+    int waiting; // waiting at stop sign --> blocks others
+    int crossing; // currently crossing --> does not block
 } state_t;
 
 state_t S[8]; // defines 8 cars to be created
@@ -162,19 +162,13 @@ void ArriveIntersection(car_t *c) {
     // assign global arrival order
     pthread_mutex_lock(&order_lock);
     S[c->cid-1].seq = next_seq++;
-    S[c->cid-1].arrived = 1;
+    S[c->cid-1].arrived = 1; // arrived
+    S[c->cid-1].waiting = 1; // now waiting at stop sign
     pthread_cond_broadcast(&order_cv);
     pthread_mutex_unlock(&order_lock);
 }
 
 //======= Crossing =======
-
-// CrossIntersection() enforces:
-//   1) per-direction FIFO using HOL semaphores
-//   2) global total order fairness using next_to_cross
-//   3) quadrant locking to prevent collisions
-
-// this combination should allow for proper, safe parallel crossings when quadrants don't overlap
 
 void CrossIntersection(car_t *c) {
     int id = c->cid - 1;
@@ -188,23 +182,47 @@ void CrossIntersection(car_t *c) {
     // must be the first for its direction
     sem_wait(&HOL[d]);
 
-    // must also wait until global sequence order allows crossing --> enforces FIFO behavior
+    // ===== stop-sign precedence enforcement =====
     pthread_mutex_lock(&order_lock);
-    while (me->seq != next_to_cross) {
-        pthread_cond_wait(&order_cv, &order_lock);
-    }
+
+    int can_go;
+    do {
+        can_go = 1;
+
+        for (int i = 0; i < 8; i++) {
+            if (i == id) continue;
+
+            // earlier arrival
+            if (S[i].waiting && S[i].seq < me->seq) {
+                if (S[i].c.dir.dir_original != c->dir.dir_original) {
+                    can_go = 0;
+                    break;
+                }
+            }
+        }
+
+        if (!can_go)
+            pthread_cond_wait(&order_cv, &order_lock);
+
+    } while (!can_go);
+
+    me->waiting = 0; // not waiting --> no longer blocking others
+    me->crossing = 1; // crossing
+    pthread_cond_broadcast(&order_cv);
+
     pthread_mutex_unlock(&order_lock);
+    // ===== end stop-sign precedence =====
 
     // locks each required quadrant to guarantee collision-free execution
-    for (int i=0;i<q.n;i++)
+    for (int i = 0; i < q.n; i++)
         pthread_mutex_lock(&QUAD[q.q[i]]);
 
     print_event("crossing", c);
 
-    // releases HOL
+    // release head-of-line so next car in same direction may proceed
     sem_post(&HOL[d]);
 
-    // simulates actual crossing duration (right=3s, straight=4s, left=5s)
+    // simulate actual crossing duration
     char o = c->dir.dir_original;
     char t = c->dir.dir_target;
     if (o == t) Spin(4.0); // straight
@@ -215,13 +233,12 @@ void CrossIntersection(car_t *c) {
         Spin(5.0); // left turn
 
     // releases quadrants
-    for (int i=0;i<q.n;i++)
+    for (int i = 0; i < q.n; i++)
         pthread_mutex_unlock(&QUAD[q.q[i]]);
 
-    // marks crossing done and allows next sequence to enter
+    // crossing finished
     pthread_mutex_lock(&order_lock);
-    me->crossed = 1;
-    next_to_cross++;
+    me->crossing = 0;
     pthread_cond_broadcast(&order_cv);
     pthread_mutex_unlock(&order_lock);
 }
@@ -270,7 +287,8 @@ int main() {
     // initializes internal car states
     for (int i=0;i<8;i++) {
         S[i].arrived = 0;
-        S[i].crossed = 0;
+        S[i].waiting = 0;
+        S[i].crossing = 0;
         S[i].seq = -1;
         S[i].c = cars[i];
     }
